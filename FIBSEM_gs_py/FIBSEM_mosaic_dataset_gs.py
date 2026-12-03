@@ -47,6 +47,7 @@ from scipy.signal import convolve2d
 from scipy.ndimage import gaussian_filter
 from scipy.optimize import curve_fit
 from scipy.ndimage import map_coordinates
+import hashlib
 
 from sklearn.linear_model import (LinearRegression,
     TheilSenRegressor,
@@ -85,6 +86,13 @@ from FIBSEM_gs_py.FIBSEM_help_functions_gs import (check_DASK,
                                                     parse_metadata_file,
                                                     read_image_coordinates)
 
+
+def pair_matches_filename(fnm_kpts1, fnm_kpts2, suffix='_matches.bin'):
+    '''Match filename that depends only on the two tiles, not on their position in fls.'''
+    path_base, f1 = os.path.split(fnm_kpts1)
+    rel2 = os.path.relpath(fnm_kpts2, path_base).replace('\\', '/')
+    key = hashlib.md5((f1 + '|' + rel2).encode()).hexdigest()[:16]
+    return os.path.join(path_base, f1.replace('_kpdes.bin', '') + '_' + key + suffix)
 
 
 def build_weight_array(shape, **kwargs):
@@ -5300,12 +5308,9 @@ class FIBSEM_mosaic_dataset:
 
             fname1 = fnms_kpts[index_pair[0]]
             fname2 = fnms_kpts[index_pair[1]]
-            path_base, f1 = os.path.split(fname1)
-            _, f2 = os.path.split(fname2)
-            if select_tiles:
-                fnm_matches = os.path.join(path_base, 'fls_{:d}_{:d}'.format(*index_pair) + f1.replace('_kpdes.bin', '_')+f2.replace('_kpdes.bin', '_select_tile_matches.bin'))
-            else:
-                fnm_matches = os.path.join(path_base, 'fls_{:d}_{:d}'.format(*index_pair) + '_matches.bin')
+            
+            suffix = '_select_tile_matches.bin' if select_tiles else '_matches.bin'
+            fnm_matches = pair_matches_filename(fname1, fname2, suffix)
             dt_kwargs['fnm_matches'] = fnm_matches
             dt_kwargs['overlap_bounds'] = overlap_bounds   # (x_min_a, x_max_a, y_min_a, y_max_a,
                                                             #  x_min_b, x_max_b, y_min_b, y_max_b)
