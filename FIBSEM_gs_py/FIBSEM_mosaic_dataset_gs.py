@@ -2044,6 +2044,24 @@ def generate_outliers_report(outliers, **kwargs):
         display(fig)
         plt.close(fig)
 
+
+def find_sliding_outliers(values, sv_apert, polyorder, sigma_thr):
+    '''
+    Outliers of a 1D per-layer trace relative to its Savitzky-Golay trend.
+    Non-finite values are always outliers. Returns indices, worst first.
+    '''
+    values = np.asarray(values, dtype=np.double)
+    finite = np.isfinite(values)
+    if not np.any(finite):
+        return np.arange(len(values))
+    x = np.arange(len(values))
+    filled = np.interp(x, x[finite], values[finite])          # savgol_filter cannot handle NaN/inf
+    delta = filled - savgol_filter(filled, sv_apert, polyorder)
+    score = np.abs(delta)
+    score[~finite] = np.inf
+    inds = np.where(score > sigma_thr * np.std(delta[finite]))[0]
+    return inds[np.argsort(score[inds])[::-1]]
+
     
 def analyze_minmax_outliers_montage_parquet(minmax_parquet_file, **kwargs):
     '''
@@ -2440,7 +2458,7 @@ class FIBSEM_mosaic_dataset:
         Evaluates parameters of FIBSEM data set (data Min/Max, Working Distance, Milling Y Voltage, FOV center positions).
 
     generate_I0_SNR_report(**kwargs)
-        Report plot of per-tile I0 (dark count) and SNR across the stack.
+        Report plot of per-tile I0 (dark count) and SNR across the stack, with outlier detection.
 
     compute_detector_target_intensity_ratios(**kwargs)
         Per-pair detector-prior target intensity ratios from per-detector average intensities.
@@ -4238,8 +4256,9 @@ class FIBSEM_mosaic_dataset:
         frame_inds : array or list
             Array of frame/layer indices to plot; default is np.arange(self.nz_tiles).
         fit_params : list
-            Savitzky-Golay smoothing for the stored self.tile_I0s, ['SG', window, polyorder].
-            Default ['SG', 11, 3]; window is clamped to the data length.
+            Savitzky-Golay smoothing for the stored self.tile_I0s and for the I0/SNR trends used in
+            outlier detection, ['SG', window, polyorder].
+            Default ['SG', 11, 3]; window is clamped to the data length (polyorder 3 needs at least 16 layers).
         Sample_ID : str
             Sample label for the plot title; default is self.Sample_ID.
         n_tiles_per_layer : int
@@ -4256,10 +4275,22 @@ class FIBSEM_mosaic_dataset:
             File name to save the PNG image. Default is os.path.splitext(self.fnm_mosaic_stack)[0] + '_I0s_SNRs.png'.
         verbose : boolean
             Display intermediate results. Default is False.
+        sigma_thr : float
+            Threshold (multiplied by sigma) for outlier determination. Default is 6.0 (6-sigma outliers).
+            Use 3-4 for short stacks (fewer than ~50 layers).
+        mark_outliers : boolean
+            If True (default), each outlier is marked with "x"; the 50 worst per tile are labeled "tile, layer".
+        exclude_I0_outliers : boolean
+            If True, I0 outliers are replaced by interpolation before smoothing self.tile_I0s.
+            Default is False. Non-finite I0s are always replaced.
 
         Returns:
         ----------
-        save_fname
+        save_fname, outliers_I0, outliers_SNR
+            outliers_I0  : pd.DataFrame with columns ['Layer', 'Tile', 'I0',  'File Path']
+            outliers_SNR : pd.DataFrame with columns ['Layer', 'Tile', 'SNR', 'File Path']
+            Empty DataFrames with these columns if no outliers are found.
+            Compatible with generate_outliers_report().
 
         '''
         if not hasattr(self, 'FIBSEM_Data') or self.FIBSEM_Data is None:
@@ -4274,6 +4305,11 @@ class FIBSEM_mosaic_dataset:
         dpi = kwargs.get('dpi', 300)
         data_dir = kwargs.get('data_dir', self.data_dir)
         fit_params = kwargs.get("fit_params", ['SG', 11, 3])
+        sigma_thr = kwargs.get('sigma_thr', 6.0)
+        mark_outliers = kwargs.get('mark_outliers', True)
+        exclude_I0_outliers = kwargs.get('exclude_I0_outliers', False)
+
+        fsmark = 6
         if save_png:
             try:
                 save_fname = kwargs.get('save_fname', os.path.splitext(self.fnm_mosaic_stack)[0] + '_I0s_SNRs.png')
@@ -4295,10 +4331,25 @@ class FIBSEM_mosaic_dataset:
         fig, axs = plt.subplots(4,1, figsize = (6,13), sharex=True)
         fig.subplots_adjust(left=0.15, bottom=0.06, right=0.99, top=0.97, wspace=0.05, hspace=0.03)
 
+        outliers_I0 = []
+        outliers_SNR = []
+        fls = self.fls.reshape(-1, n_tiles_per_layer)
+
         for k in np.arange(n_tiles_per_layer):
-            my_col = plt.get_cmap("gist_rainbow_r")((n_tiles_per_layer-k)/(n_tiles_per_layer-1))
+            my_col = plt.get_cmap("gist_rainbow_r")(0.0 if n_tiles_per_layer == 1 else (n_tiles_per_layer-k)/(n_tiles_per_layer-1))
             I0k  = I0s[frame_inds, k]
-            I0k_smothed = savgol_filter(I0s[:, k].astype(np.double), sv_apert, fit_params[2])
+            inds_I0  = find_sliding_outliers(I0s[:, k],  sv_apert, fit_params[2], sigma_thr)
+            inds_SNR = find_sliding_outliers(SNRs[:, k], sv_apert, fit_params[2], sigma_thr)
+            good = np.isfinite(I0s[:, k])
+            if exclude_I0_outliers:
+                good[inds_I0] = False
+            I0k_clean = I0s[:, k].astype(np.double)
+            if np.any(good):                                  # bridge bad layers by interpolation
+                layers = np.arange(len(good))
+                I0k_clean[~good] = np.interp(layers[~good], layers[good], I0k_clean[good])
+            else:                                             # no usable I0 for this tile
+                I0k_clean[:] = float(self.Scaling[1, 0])
+            I0k_smothed = savgol_filter(I0k_clean, sv_apert, fit_params[2])
             I0s_smothed[:, k] = I0k_smothed
             SNRk = SNRs[frame_inds, k]
             if k == tile_id:
@@ -4310,6 +4361,19 @@ class FIBSEM_mosaic_dataset:
             else:
                 axs[0].plot(frame_inds, I0k, color=my_col, marker='.', linestyle='none', markersize=2)
                 axs[1].plot(frame_inds, SNRk, color=my_col, marker='.', linestyle='none', markersize=2)
+            for ax, vals, inds, outliers in ((axs[0], I0s[:, k],  inds_I0,  outliers_I0),
+                                             (axs[1], SNRs[:, k], inds_SNR, outliers_SNR)):
+                outliers.extend([int(l), int(k), vals[l], fls[l, k]] for l in inds)
+                if mark_outliers:
+                    shown = inds[np.isin(inds, frame_inds) & np.isfinite(vals[inds])]
+                    ax.plot(shown, vals[shown], color=my_col, marker='x', markersize=4, linestyle='none')
+                    for l in shown[:50]:                      # label the 50 worst per tile
+                        ax.text(l, vals[l], '{:d}, {:d}'.format(int(k), int(l)), fontsize=fsmark)
+
+        outliers_I0  = pd.DataFrame(outliers_I0,  columns=['Layer', 'Tile', 'I0',  'File Path'])
+        outliers_SNR = pd.DataFrame(outliers_SNR, columns=['Layer', 'Tile', 'SNR', 'File Path'])
+        print(time.strftime('%Y/%m/%d  %H:%M:%S') + '   Found {:d} I0 outliers and {:d} SNR outliers (sigma_thr = {:.1f})'.format(
+            len(outliers_I0), len(outliers_SNR), sigma_thr))
 
         for ax in axs:
             ax.grid(True)
@@ -4331,7 +4395,7 @@ class FIBSEM_mosaic_dataset:
 
         self.tile_I0s = I0s_smothed
 
-        return save_fname
+        return save_fname, outliers_I0, outliers_SNR
 
 
     def generate_intensity_report(self, **kwargs):
