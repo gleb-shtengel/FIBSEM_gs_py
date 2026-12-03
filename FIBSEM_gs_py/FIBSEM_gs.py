@@ -9366,6 +9366,8 @@ def evaluate_FIBSEM_frame(params):
             If True, SNR analysis via simulated Variance vs. Intensity is performed and added to the returned dictionary. Default is False.
         gradient_thr : float
             Fractional threshold for gradient filtering. Default is 0.25.
+        thresholds_SNR_analysis : list [thr_min_SNR_analysis, thr_max_SNR_analysis]
+            CDF thresholds for the intensity range used in SNR analysis. Default is [1e-2, 1e-2].
 
     Returns:
     ----------
@@ -9383,6 +9385,7 @@ def evaluate_FIBSEM_frame(params):
     percentile = kwargs.get('percentile', 50)
     analyze_SNR = kwargs.get('analyze_SNR', False)
     gradient_thr = kwargs.get('gradient_thr', 0.25)
+    thresholds_SNR_analysis = kwargs.get('thresholds_SNR_analysis', [1e-2, 1e-2])
     ex_error=None
     try:
         frame = FIBSEM_frame(fl, ftype=ftype, calculate_scaled_images=calculate_scaled_images)
@@ -9493,10 +9496,10 @@ def evaluate_FIBSEM_frame(params):
                 if gradient_thr < 0.99:
                     abs_grad = calculate_gradient_map(frame.RawImageA, disp_res=False)
                     gr_min, gr_max = get_min_max_thresholds(abs_grad, thr_min=gradient_thr, disp_res=False)
-                    res_SNR = Single_Image_Noise_Statistics(frame.RawImageA,
+                    res_SNR = Single_Image_Noise_Statistics(frame.RawImageA, thresholds_SNR_analysis=thresholds_SNR_analysis,
                         filter_array=abs_grad < gr_min, disp_res=False, save_res_png=False)
                 else:
-                    res_SNR = Single_Image_Noise_Statistics(frame.RawImageA,
+                    res_SNR = Single_Image_Noise_Statistics(frame.RawImageA, thresholds_SNR_analysis=thresholds_SNR_analysis,
                         disp_res=False, save_res_png=False)
                 I0_val, SNR_val = res_SNR['I0'], res_SNR['SNR0a']
             except Exception as err:
@@ -9571,12 +9574,17 @@ def evaluate_FIBSEM_frames_dataset(fls, DASK_client, **kwargs):
         If True (default), intermediate messages and results will be displayed.
     use_existing_data : boolean
         Default is False. If True and the data exists (saved to Parquet), use that.
+        NOTE: in that case the frames are not re-evaluated, so changes to per-frame analysis
+        parameters (e.g. thresholds_SNR_analysis, gradient_thr, analyze_SNR, image_name) have no effect
+        until the Parquet file is deleted or use_existing_data=False.
     percentile : int
         Percentile value for data evaluation. Default is 50.
     analyze_SNR : boolean
         If True, SNR analysis via simulated Variance vs. Intensity is performed and added to the returned dictionary. Default is False.
     gradient_thr : float
         Fractional threshold for gradient filtering. Default is 0.25.
+    thresholds_SNR_analysis : list [thr_min_SNR_analysis, thr_max_SNR_analysis]
+        CDF thresholds for the intensity range used in SNR analysis. Default is [1e-2, 1e-2].
 
     Returns:
     ----------
@@ -9634,6 +9642,7 @@ def evaluate_FIBSEM_frames_dataset(fls, DASK_client, **kwargs):
     verbose = kwargs.get("verbose", False)
     analyze_SNR = kwargs.get('analyze_SNR', False)
     gradient_thr = kwargs.get('gradient_thr', 0.25)
+    thresholds_SNR_analysis = kwargs.get('thresholds_SNR_analysis', [1e-2, 1e-2])
     use_existing_data = kwargs.get('use_existing_data', False)
 
     if use_existing_data and os.path.exists(FIBSEM_Data_parquet_path):
@@ -9751,7 +9760,7 @@ def evaluate_FIBSEM_frames_dataset(fls, DASK_client, **kwargs):
             # difference between submission completing in seconds vs. hours for
             # million-frame datasets.
             _WORKER_KWARG_KEYS = ('ftype', 'image_name', 'thr_min', 'thr_max', 'nbins',
-                      'percentile', 'analyze_SNR', 'gradient_thr')
+                'percentile', 'analyze_SNR', 'gradient_thr', 'thresholds_SNR_analysis')
             worker_kwargs = {k: kwargs[k] for k in _WORKER_KWARG_KEYS if k in kwargs}
             params_s2 = [[fl, worker_kwargs] for fl in np.array(fls)[frame_inds]]
             results_s2 = []
@@ -13364,12 +13373,17 @@ class FIBSEM_dataset:
             If True, SNR analysis via simulated Variance vs. Intensity is performed and added to the returned dictionary. Default is True.
         gradient_thr : float
             Fractional threshold for gradient filtering. Default is 0.25.
+        thresholds_SNR_analysis : list [thr_min_SNR_analysis, thr_max_SNR_analysis]
+            CDF thresholds for the intensity range used in SNR analysis. Default is [1e-2, 1e-2].
         Mill_Volt_Rate_um_per_V : float
             Milling Voltage to Z conversion (µm/V). Default is 31.235258870176065.
         FIBSEM_Data_parquet : str
             File path of the Parquet file for the FIBSEM data set data to be saved (Data Min/Max, Working Distance, Milling Y Voltage, FOV center positions).
         use_existing_data : boolean
-            Default is False. If True and the data exists (saved to Parquet), use that.            
+            Default is False. If True and the data exists (saved to Parquet), use that.
+            NOTE: in that case the frames are not re-evaluated, so changes to per-frame analysis
+            parameters (e.g. thresholds_SNR_analysis, gradient_thr, analyze_SNR) have no effect
+            until the Parquet file is deleted or use_existing_data=False.           
         verbose : boolean
             If True (default), intermediate messages and results will be displayed.
 
@@ -13416,6 +13430,7 @@ class FIBSEM_dataset:
         percentile = kwargs.get('percentile', self.percentile)
         analyze_SNR = kwargs.get('analyze_SNR', True)
         gradient_thr = kwargs.get('gradient_thr', 0.25)
+        thresholds_SNR_analysis = kwargs.get('thresholds_SNR_analysis', [1e-2, 1e-2])
 
         if hasattr(self, 'Mill_Volt_Rate_um_per_V'):
             Mill_Volt_Rate_um_per_V = kwargs.get("Mill_Volt_Rate_um_per_V", self.Mill_Volt_Rate_um_per_V)
@@ -13439,6 +13454,7 @@ class FIBSEM_dataset:
                         'percentile' : percentile,
                         'analyze_SNR' : analyze_SNR,
                         'gradient_thr' : gradient_thr,
+                        'thresholds_SNR_analysis' : thresholds_SNR_analysis,
                         'Mill_Volt_Rate_um_per_V' : Mill_Volt_Rate_um_per_V,
                         'FIBSEM_Data_parquet' : FIBSEM_Data_parquet,
                         'verbose' : verbose,

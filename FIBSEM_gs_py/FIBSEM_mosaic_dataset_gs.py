@@ -4110,10 +4110,15 @@ class FIBSEM_mosaic_dataset:
             If True, SNR analysis via simulated Variance vs. Intensity is performed and added to the returned dictionary. Default is True.
         gradient_thr : float
             Fractional threshold for gradient filtering. Default is 0.25.
+        thresholds_SNR_analysis : list [thr_min_SNR_analysis, thr_max_SNR_analysis]
+            CDF thresholds for the intensity range used in SNR analysis. Default is [1e-2, 1e-2].
         FIBSEM_Data_parquet : str
             File path of the Parquet file for the FIBSEM data set data to be saved (Data Min/Max, Working Distance, Milling Y Voltage, FOV center positions).
         use_existing_data : boolean
-            Default is False. If True and the data exists (saved to Parquet), use that.            
+            Default is False. If True and the data exists (saved to Parquet), use that.
+            NOTE: in that case the frames are not re-evaluated, so changes to per-frame analysis
+            parameters (e.g. thresholds_SNR_analysis, gradient_thr, analyze_SNR) have no effect
+            until the Parquet file is deleted or use_existing_data=False.            
         verbose : boolean
             If True, intermediate messages and results will be displayed. Default is False.
 
@@ -4165,6 +4170,7 @@ class FIBSEM_mosaic_dataset:
         percentile = kwargs.get('percentile', self.percentile)
         analyze_SNR = kwargs.get('analyze_SNR', True)
         gradient_thr = kwargs.get('gradient_thr', 0.25)
+        thresholds_SNR_analysis = kwargs.get('thresholds_SNR_analysis', [1e-2, 1e-2])
         self.percentile = percentile
         local_kwargs = {'use_DASK' : use_DASK,
                         'DASK_client_retries' : DASK_client_retries,
@@ -4178,6 +4184,7 @@ class FIBSEM_mosaic_dataset:
                         'percentile' : percentile,
                         'analyze_SNR' : analyze_SNR,
                         'gradient_thr' : gradient_thr,
+                        'thresholds_SNR_analysis' : thresholds_SNR_analysis,
                         'sliding_minmax' : False,
                         'fit_params' : fit_params,
                         'FIBSEM_Data_parquet' : FIBSEM_Data_parquet,
