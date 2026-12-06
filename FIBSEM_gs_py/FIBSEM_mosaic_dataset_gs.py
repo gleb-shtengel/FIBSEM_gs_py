@@ -4571,6 +4571,12 @@ class FIBSEM_mosaic_dataset:
         dpercentiles = np.array(self.FIBSEM_Data['dpercentiles']).reshape(self.nz_tiles, n_tiles_per_layer)
         intensity_means       = (dmeans       - self.tile_I0s) * self.tile_scales
         intensity_percentiles = (dpercentiles - self.tile_I0s) * self.tile_scales
+        # Exclude flagged bad frames (flag_bad_intensity_tiles) from curves, averages and rescaling.
+        bad_t = getattr(self, 'bad_intensity_tiles', None)
+        if kwargs.get('exclude_bad_tiles', True) and bad_t is not None \
+                and np.shape(bad_t) == intensity_means.shape:
+            intensity_means       = np.where(bad_t, np.nan, intensity_means)
+            intensity_percentiles = np.where(bad_t, np.nan, intensity_percentiles)
 
         if verbose:
             print('Generating Plot')
@@ -4604,8 +4610,8 @@ class FIBSEM_mosaic_dataset:
         axs[0].text(0.05, 0.10, 'target_damp   = {:.1f}'.format(target_damp), transform=axs[0].transAxes)
         axs[0].text(0.05, 0.05, 'anchor_damp   = {:.1f}'.format(anchor_damp), transform=axs[0].transAxes)
 
-        average_intensity_means = intensity_means.mean(axis=1)
-        average_intensity_percentiles = intensity_percentiles.mean(axis=1)
+        average_intensity_means = np.nanmean(intensity_means, axis=1)
+        average_intensity_percentiles = np.nanmean(intensity_percentiles, axis=1)
         average_intensity_means_smothed = savgol_filter(average_intensity_means.astype(np.double), sv_apert, fit_params[2])
         average_intensity_percentiles_smothed = savgol_filter(average_intensity_percentiles.astype(np.double), sv_apert, fit_params[2])   
         axs[2].plot(frame_inds, average_intensity_means, color='magenta', linewidth = 0.85, label='All Tiles Averaged Mean Int.')
@@ -7563,6 +7569,58 @@ class FIBSEM_mosaic_dataset:
 
         return valid_tile_flat
 
+    def flag_bad_intensity_tiles(self, **kwargs):
+        '''
+        Flag tiles whose whole-frame intensity is anomalous (blank/dark/corrupt frames) so that
+        solve_intensity_normalization() can ignore them. Sets self.bad_intensity_tiles
+        (bool array, shape (nz_tiles, n_tiles_per_layer)). Requires evaluate_FIBSEM_statistics()
+        and a set self.tile_I0s.
+
+        A tile is flagged if its dark-subtracted level (dmeans - I0) is non-finite or <= 0, or if
+        it deviates from the median of the SAME tile in neighbouring layers by more than log_thr
+        (natural log), after dividing out the layer-wide median deviation. The latter step keeps
+        layers that are uniformly brighter/darker (e.g. a gain change) from being flagged.
+
+        kwargs:
+        ----------
+        half_window : int
+            Neighbouring layers (+/- half_window, excluding the layer itself) forming the reference. Default 3.
+        log_thr : float
+            |ln(level / reference)| above this flags a tile. Default 0.25 (about 25%).
+        verbose : boolean
+            Print per-layer counts. Default False.
+
+        Returns: self.bad_intensity_tiles
+        '''
+        hw      = int(kwargs.get('half_window', 3))
+        log_thr = float(kwargs.get('log_thr', 0.25))
+        verbose = kwargs.get('verbose', False)
+        if not hasattr(self, 'FIBSEM_Data') or self.FIBSEM_Data is None or 'dmeans' not in self.FIBSEM_Data:
+            raise RuntimeError("FIBSEM_Data['dmeans'] not available. Run evaluate_FIBSEM_statistics() first.")
+        nz, nt = self.nz_tiles, self.n_tiles_per_layer
+        sig = np.asarray(self.FIBSEM_Data['dmeans'], dtype=np.float64).reshape(nz, nt) \
+              - np.asarray(self.tile_I0s, dtype=np.float64).reshape(nz, nt)
+        sig_pos = np.where(np.isfinite(sig) & (sig > 0), sig, np.nan)
+        ref = np.full((nz, nt), np.nan)
+        for z in range(nz):
+            idx = [k for k in range(max(0, z - hw), min(nz, z + hw + 1)) if k != z]
+            if idx:
+                with np.errstate(all='ignore'):
+                    ref[z] = np.nanmedian(sig_pos[idx], axis=0)
+        with np.errstate(all='ignore'):
+            rel = sig_pos / ref
+            g   = np.nanmedian(rel, axis=1)
+            g   = np.where(np.isfinite(g) & (g > 0), g, 1.0)
+            dev = np.abs(np.log(rel / g[:, None]))
+        bad = ~(np.isfinite(sig) & (sig > 0))
+        bad |= np.isfinite(dev) & (dev > log_thr)
+        self.bad_intensity_tiles = bad
+        if verbose:
+            per = {int(z): int(bad[z].sum()) for z in range(nz) if bad[z].any()}
+            print(time.strftime('%Y/%m/%d  %H:%M:%S') + '   flag_bad_intensity_tiles: {} tiles flagged; per layer: {}'.format(
+                int(bad.sum()), per))
+        return bad
+
     def solve_intensity_normalization(self, **kwargs):
         '''
         Solve for per-tile multiplicative intensity scale factors using bundle optimization.
@@ -7641,6 +7699,14 @@ class FIBSEM_mosaic_dataset:
           and concentrates the anchor on poorly-connected tiles. If False, apply anchor_damp
           uniformly to every tile.
 
+        ratio_range : (float, float) or None
+          Pairs whose intensity ratio falls outside this range are excluded from the solve.
+          Default (0.25, 4.0). None disables the cut.
+        exclude_bad_tiles : bool
+          If True (default) and flag_bad_intensity_tiles() has been run (self.bad_intensity_tiles),
+          all pairs touching flagged tiles are dropped, flagged tiles get no anchor row, and after
+          the solve their scale is set to the median scale of the good tiles in the same layer.
+
         verbose : boolean
           Display intermediate results. Default is False.
 
@@ -7660,6 +7726,8 @@ class FIBSEM_mosaic_dataset:
         anchor_source        = kwargs.get('anchor_source', 'frame_percentile')
         anchor_log_scales    = kwargs.get('anchor_log_scales', None)
         anchor_degree_weighted = kwargs.get('anchor_degree_weighted', True)
+        exclude_bad_tiles    = kwargs.get('exclude_bad_tiles', True)
+        ratio_range          = kwargs.get('ratio_range', (0.25, 4.0))
 
         w_sqrt_intra = np.sqrt(intralayer_weight)
         w_sqrt_inter = np.sqrt(interlayer_weight)
@@ -7715,6 +7783,29 @@ class FIBSEM_mosaic_dataset:
             raise ValueError(
                 "method '{}' not supported. Use 'SIFT', 'mean', 'percentile', "
                 "'overlap_mean', or 'overlap_percentile'.".format(method))
+
+        # Sanity cut on pair ratios: implausible values (e.g. 0.0003 or 3500) come from dark/blank overlaps.
+        if ratio_range is not None:
+            with np.errstate(invalid='ignore'):
+                in_range = np.isfinite(ratios) & (ratios >= ratio_range[0]) & (ratios <= ratio_range[1])
+            if verbose:
+                print('ratio_range={}: {} of {} pairs dropped'.format(
+                    tuple(ratio_range), int(np.sum(valid & ~in_range)), int(np.sum(valid))))
+            valid = valid & in_range
+
+        # Drop every pair touching a tile flagged by flag_bad_intensity_tiles() (blank/dark/corrupt frames).
+        bad_flat = None
+        if exclude_bad_tiles and getattr(self, 'bad_intensity_tiles', None) is not None:
+            bad_flat = np.asarray(self.bad_intensity_tiles, dtype=bool).ravel()
+            if bad_flat.size == self.nz_tiles * self.n_tiles_per_layer:
+                ip_ = np.asarray(self.index_pairs)
+                pair_bad = bad_flat[ip_[:, 0]] | bad_flat[ip_[:, 1]]
+                if verbose:
+                    print('Excluding {} bad-intensity tiles: {} of {} pairs dropped from the intensity solve'.format(
+                        int(bad_flat.sum()), int(np.sum(valid & pair_bad)), int(np.sum(valid))))
+                valid = valid & ~pair_bad
+            else:
+                bad_flat = None
 
         if np.sum(valid) == 0:
           if verbose:
@@ -7783,9 +7874,11 @@ class FIBSEM_mosaic_dataset:
                         anchor_source,
                         'dmeans' if anchor_source == 'frame_mean' else 'dpercentiles'))
             # Center so the anchor is a pure relative prior (mean log-scale 0), matching the gauge.
+            if bad_flat is not None:
+                x0 = np.where(bad_flat, np.nan, x0)      # no anchor for bad frames
             x0 = x0 - np.nanmean(x0)
 
-            deg = np.bincount(self.index_pairs[valid].ravel().astype(np.int64),
+            deg =np.bincount(self.index_pairs[valid].ravel().astype(np.int64),
                               minlength=V).astype(np.float64)
             lam = (anchor_damp / np.sqrt(1.0 + deg)) if anchor_degree_weighted \
                   else np.full(V, anchor_damp, dtype=np.float64)
@@ -7808,6 +7901,14 @@ class FIBSEM_mosaic_dataset:
         # Normalise: geometric mean of all scale factors = 1
         log_scales -= np.mean(log_scales)
         tile_scales = 1.0 / np.exp(log_scales).reshape(self.nz_tiles, self.n_tiles_per_layer)
+
+        # Bad tiles carried no constraints: give them their layer's median scale (good tiles only).
+        if bad_flat is not None and bad_flat.any():
+            bad2d = bad_flat.reshape(self.nz_tiles, self.n_tiles_per_layer)
+            for z in np.flatnonzero(bad2d.any(axis=1)):
+                good_z = ~bad2d[z]
+                fill = np.median(tile_scales[z, good_z]) if good_z.any() else 1.0
+                tile_scales[z, bad2d[z]] = fill
 
         if verbose:
             print('Intensity normalization method: ' + method)
