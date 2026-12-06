@@ -6568,6 +6568,15 @@ class FIBSEM_mosaic_dataset:
             translations. Requires an mFOV-hexagonal layout and a stored self.avg_disp - run
             check_mfov_hexagonal_pattern(save_avg_disp=True) first; the step prints a note and is
             skipped if either is missing. Default is True.
+        connectivity_check : boolean
+            If True (default), only tiles in the LARGEST connected component of the valid-pair graph
+            are treated as positioned by the solve. Tiles in small isolated groups (which match only
+            each other) are determined only up to a common translation - lsqr's minimum-norm
+            solution drops them at the centre of the mosaic - so they are handled like unconstrained
+            tiles (replace_unconstrained_tiles) instead. The absolute-position shift (dx, dy) is also
+            computed from the main component only. Set False for the previous behaviour.
+        orphan_neighbors : int
+            Passed to replace_tiles_with_canonical_mfov_positions. Default 6.
         Returns:
         ----------
         tile_positions : ndarray, shape (nz_tiles, n_tiles_per_layer, 2)
@@ -6627,6 +6636,10 @@ class FIBSEM_mosaic_dataset:
             # with the ShiftTransform paths.
             # ------------------------------------------------------------------
             valid_tile_flat = self._solve_affine_bundle(**kwargs)
+            if connectivity_check:
+                # keep only tiles anchored to the main body; the rest get canonical translations below
+                valid_tile_flat = np.flatnonzero(self._main_component_tile_mask(
+                    self.SIFT_transformation_valid, verbose=verbose))
 
         else:
             # ------------------------------------------------------------------
@@ -6723,6 +6736,12 @@ class FIBSEM_mosaic_dataset:
             # from all valid rows gives exactly the tiles whose lsqr-solved positions
             # are meaningful (i.e. anchored by real image data).
             valid_tile_flat = np.unique(self.index_pairs[valid_constraint_mask])  # flat 1D tile indices
+            if connectivity_check:
+                # Tiles with >=1 valid pair are NOT necessarily anchored: an isolated group of tiles that
+                # match only each other is positioned by lsqr only up to a common translation (minimum-norm
+                # => its centre lands at the mosaic centre). Keep only the largest connected component;
+                # the rest are treated as unconstrained (replaced below, with canonical mFOV positions).
+                valid_tile_flat = np.flatnonzero(self._main_component_tile_mask(valid_constraint_mask, verbose=verbose))
             valid_z = valid_tile_flat // self.n_tiles_per_layer   # layer index
             valid_t = valid_tile_flat  % self.n_tiles_per_layer   # within-layer tile index
 
@@ -6750,8 +6769,12 @@ class FIBSEM_mosaic_dataset:
             if len(unconstrained):
                 lt_unc = np.column_stack([unconstrained // self.n_tiles_per_layer,
                                           unconstrained %  self.n_tiles_per_layer])
+                tile_valid_mask = np.zeros(n_all, dtype=bool)
+                tile_valid_mask[np.asarray(valid_tile_flat, dtype=np.int64)] = True
                 replaced_unc = self.replace_tiles_with_canonical_mfov_positions(
                     lt_unc, only_invalid=False, include_unconstrained=False,
+                    tile_valid_flat=tile_valid_mask,
+                    orphan_neighbors=kwargs.get('orphan_neighbors', 6),
                     TPM=kwargs.get('TPM', self.TPM), verbose=verbose)
                 n_replaced_unconstrained = 0 if replaced_unc is None else len(replaced_unc)
 
