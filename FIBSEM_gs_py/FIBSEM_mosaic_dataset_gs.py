@@ -3505,6 +3505,48 @@ class FIBSEM_mosaic_dataset:
                 'outliers': outliers}
 
 
+    def _main_component_tile_mask(self, pair_valid, verbose=False):
+        '''
+        Flat boolean mask (nz_tiles * n_tiles_per_layer) of the tiles that belong to the LARGEST
+        connected component of the graph whose edges are the valid pairs `pair_valid`.
+        ©G.Shtengel 2026
+
+        Why: a tile that has >=1 valid pair is NOT necessarily anchored to the rest of the stack.
+        A small group of tiles that match only each other (an "island") is determined by the
+        least-squares solve only up to a common translation; lsqr's minimum-norm solution puts
+        the island's centre at the centre of the mosaic. Only tiles in the main component have
+        meaningful absolute positions.
+
+        pair_valid : bool array (self.C,) - which constraint rows count as edges.
+        Returns : bool array (V,), True for tiles in the main component. Also stores a summary
+        in self._last_connectivity.
+        '''
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components
+        V  = self.nz_tiles * self.n_tiles_per_layer
+        ip = np.asarray(self.index_pairs)[np.asarray(pair_valid, dtype=bool)]
+        in_pair = np.zeros(V, dtype=bool)
+        if len(ip) == 0:
+            return in_pair
+        in_pair[np.unique(ip)] = True
+        g = coo_matrix((np.ones(len(ip), dtype=np.float32), (ip[:, 0], ip[:, 1])), shape=(V, V))
+        n_comp, lab = connected_components(g, directed=False)
+        sizes     = np.bincount(lab[in_pair], minlength=n_comp)
+        main_mask = in_pair & (lab == sizes.argmax())
+        stray     = in_pair & ~main_mask
+        self._last_connectivity = {'n_main_tiles': int(main_mask.sum()),
+                                   'n_island_tiles': int(stray.sum()),
+                                   'n_islands': int(len(np.unique(lab[stray]))),
+                                   'n_no_pair_tiles': int((~in_pair).sum())}
+        if verbose:
+            print(time.strftime('%Y/%m/%d  %H:%M:%S') + '   connectivity: main component {:d} tiles; '
+                  '{:d} tiles in {:d} multi-tile islands (not anchored to the main body); '
+                  '{:d} tiles with no valid pair.'.format(
+                      self._last_connectivity['n_main_tiles'], self._last_connectivity['n_island_tiles'],
+                      self._last_connectivity['n_islands'], self._last_connectivity['n_no_pair_tiles']))
+        return main_mask
+
+
     def replace_tiles_with_canonical_mfov_positions(self, outliers=None, **kwargs):
         '''
         Overwrite tr_matr translations of the selected tiles with their canonical mFOV-hexagon
@@ -3546,6 +3588,21 @@ class FIBSEM_mosaic_dataset:
             tiles are moved. Set False to replace every targeted tile. Also accepted under its
             former name only_sift_invalid.
         verbose : bool - print/display the replaced tiles. Default True.
+        connectivity_check : bool
+            If True (default), a tile counts as valid only if it belongs to the LARGEST connected
+            component of the valid-pair graph. Tiles in small isolated groups (islands) are then
+            treated as unconstrained: they are re-placed, and they no longer contribute to the
+            mFOV-center estimate. Set False for the former behaviour (valid = in >=1 valid pair).
+        tile_valid_flat : bool array (nz_tiles * n_tiles_per_layer,) or None
+            Optional precomputed validity mask (e.g. passed by solve_stack_stitching). Overrides
+            the validity derived from the pair flags.
+        orphan_neighbors : int
+            For an mFOV with NO valid tile, its center is estimated from the solved centers of this
+            many nearest mFOVs in the same layer that do have valid tiles (default 6): the median of
+            (solved center - nominal center) over those neighbours is added to this mFOV's nominal
+            center. This relies only on the nominal spacing between neighbouring mFOVs, not on
+            the global nominal frame. If the layer has no valid mFOV at all, the median of the
+            mFOV's current tile positions is used.
         TPM : int
             Tiles per mFOV (hexagonal layout). Default self.TPM (set at __init__, default 91).
 
@@ -3588,7 +3645,14 @@ class FIBSEM_mosaic_dataset:
 
         # per-tile validity (tile present in >=1 valid pair of the chosen method)
         tile_valid_flat = np.zeros(L * nt, dtype=bool)
-        tile_valid_flat[np.unique(self.index_pairs[np.asarray(getattr(self, valid_attr), dtype=bool)])] = True
+        pair_valid_arr = np.asarray(getattr(self, valid_attr), dtype=bool)
+        tile_valid_flat[np.unique(self.index_pairs[pair_valid_arr])] = True
+        tile_valid_override = kwargs.get('tile_valid_flat', None)
+        if tile_valid_override is not None:
+            tile_valid_flat = np.asarray(tile_valid_override, dtype=bool).ravel().copy()
+        elif kwargs.get('connectivity_check', True):
+            # tiles in isolated groups are not anchored to the stack: do not trust them
+            tile_valid_flat &= self._main_component_tile_mask(pair_valid_arr, verbose=verbose)
         tile_valid      = tile_valid_flat.reshape(L, n_mfov, TPM)
         n_unconstrained = int((~tile_valid_flat).sum())
 
@@ -3615,6 +3679,24 @@ class FIBSEM_mosaic_dataset:
         has_valid  = tile_valid.any(axis=2)                              # (L, n_mfov) mFOVs holding >=1 valid tile
         center_est[has_valid] = np.nanmedian(masked[has_valid], axis=1)  # (n_sel, 2) median over the valid tiles only
 
+        # mFOVs with NO valid tile: do not trust the global nominal frame. Use the nominal offset to the
+        # nearest mFOVs that DO have valid tiles, applied to their solved centers (local, relative).
+        K_nb       = int(kwargs.get('orphan_neighbors', 6))
+        nominal    = np.asarray(-self.default_tr_matr[:, :, 0:2, 2], dtype=np.float64).reshape(L, n_mfov, TPM, 2)
+        nom_center = np.median(nominal - avg_disp[None, None, :, :], axis=2)   # (L, n_mfov, 2)
+        n_orphan   = 0
+        n_orphan_nb = 0
+        for l_o, m_o in np.argwhere(~has_valid):
+            n_orphan += 1
+            ok = np.flatnonzero(has_valid[l_o])
+            if len(ok) == 0:
+                continue                                  # keep the fallback median over current positions
+            d  = np.linalg.norm(nom_center[l_o, ok] - nom_center[l_o, m_o], axis=1)
+            nb = ok[np.argsort(d)[:K_nb]]
+            off = np.median(center_est[l_o, nb] - nom_center[l_o, nb], axis=0)
+            center_est[l_o, m_o] = nom_center[l_o, m_o] + off
+            n_orphan_nb += 1
+
         replaced_rows = []
         for l, abs_tile in lt:
             l, abs_tile = int(l), int(abs_tile)
@@ -3632,6 +3714,8 @@ class FIBSEM_mosaic_dataset:
             print('replace_tiles_with_canonical_mfov_positions: validity from self.{}; {:d} tiles '
                   'targeted ({:d} unconstrained in the stack); replaced {:d}.'.format(
                       valid_attr, len(lt), n_unconstrained, len(replaced)))
+            print('   {:d} (layer, mFOV) units have no valid tile; {:d} of them positioned from neighbouring mFOVs.'.format(
+                      n_orphan, n_orphan_nb))
             display(replaced)
         return replaced
 
@@ -6500,6 +6584,7 @@ class FIBSEM_mosaic_dataset:
         subtract_linear_fit =  kwargs.get("subtract_linear_fit", [True, True])   # If True, the linear slope will be subtracted from the cumulative shifts.
         subtract_FOVtrend_from_fit = kwargs.get("subtract_FOVtrend_from_fit", [True, True])
         replace_unconstrained_tiles = kwargs.get('replace_unconstrained_tiles', True)
+        connectivity_check = kwargs.get('connectivity_check', True)
 
         w_sqrt_intra = np.sqrt(intralayer_weight)
         w_sqrt_inter = np.sqrt(interlayer_weight)
@@ -7999,7 +8084,7 @@ class FIBSEM_mosaic_dataset:
         add_tile_ids : bool
             If True, tile IDs are added to the plot. Default is False.
         tile_id_fontsize : int
-            Tile ID text font size. Default is 12.
+            Tile ID text font size. Default is 6.
         dpi : int
             DPI. Default is 300.
         save_to_dat : boolean
@@ -8063,7 +8148,7 @@ class FIBSEM_mosaic_dataset:
         image_fname = kwargs.get('image_fname',  self.fls[layer_id].ravel()[0].replace('0-0-0.dat', 'layer_mosaic.jpg'))
         overlay_tile_grid = kwargs.get('overlay_tile_grid', True)
         add_tile_ids = kwargs.get('add_tile_ids', False)
-        tile_id_fontsize = kwargs.get('tile_id_fontsize', 12)
+        tile_id_fontsize = kwargs.get('tile_id_fontsize', 6)
         thr_min = kwargs.get('thr_min', 1.0e-3)
         thr_max = kwargs.get('thr_max', 1.0e-3)
         nbins = kwargs.get('nbins', 256)
