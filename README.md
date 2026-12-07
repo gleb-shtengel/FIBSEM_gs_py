@@ -6,7 +6,7 @@ The main features of this workflow:
 -   Allows for evaluation of the registration quality using various metrics (Normalized Sum of Absolute Differences, Normalized Cross-Correlation, Normalized Mutual Information, Fourier Shell Correlation).
 -   The resulting registered stack can be saved as a single MRC or HDF5 file or as a sharded OME-ZARR (v2 or v3) store viewable in Neuroglancer.
 -   Can be performed on a single workstation (with decent number of cores and memory). A month-long FIB-SEM acquisition takes about 2-3 days to process.
--   Supports multi-tile, multi-layer mosaic (montage) acquisitions, including MSEM hexagonal mFOV layouts: global bundle-adjustment stitching with separate intra-layer and inter-layer constraint weights, per-tile multiplicative intensity normalization, and robust detection / invalidation / replacement of outlier tiles.
+-   Supports multi-tile, multi-layer mosaic (montage) acquisitions, including MSEM hexagonal mFOV layouts: global bundle-adjustment stitching with separate intra-layer and inter-layer constraint weights, per-tile multiplicative intensity normalization, and robust detection / invalidation / replacement of outlier tiles. The position solve is connectivity-aware (only the largest connected group of tiles anchors the solution; isolated tile islands and whole mFOVs without a valid tile are placed from canonical / neighbouring-mFOV positions instead of being dragged to the mosaic center), and the intensity solve can exclude blank / dark / corrupt frames and implausible overlap ratios.
 
 ## "Register_FIB-SEM_stack_DASK_v4_example1.ipynb" - Example Python Notebook for perfroming FIB-SEM stack registration of cultured cell sample.
 
@@ -512,6 +512,12 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
         Per-tile dark-count offset.
     tile_scales : 2D float array (nz_tiles, n_tiles_per_layer)
         Per-tile multiplicative intensity scale factor from solve_intensity_normalization.
+    bad_intensity_tiles : 2D bool array (nz_tiles, n_tiles_per_layer)
+        Tiles flagged by flag_bad_intensity_tiles (blank / dark / corrupt frames). Ignored by the
+        intensity solve and the intensity report.
+    _last_connectivity : dict
+        Summary of the most recent connectivity check in the position solve: n_main_tiles,
+        n_island_tiles, n_islands, n_no_pair_tiles.
 
     Methods:
     ----------
@@ -530,7 +536,8 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
         Report plot of per-tile I0 (dark count) and SNR across the stack.
     generate_intensity_report(**kwargs)
         Report plot of per-tile mean/percentile intensities across the stack; optionally
-        rescales tile_scales.
+        rescales tile_scales. Tiles flagged in bad_intensity_tiles are left out of the curves,
+        the layer averages and the rescaling (exclude_bad_tiles=False to include them).
     compute_frame_intensity_ratios(**kwargs)
         Required precondition for solve_intensity_normalization(method='mean'/'percentile').
     extract_keypoints(**kwargs)
@@ -566,6 +573,13 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
         'SIFT-ECC', 'SIFT-Affine' (full per-tile affine from all inlier keypoint matches).
         replace_unconstrained_tiles (default True) gives tiles with no valid constraint their
         canonical mFOV-hexagon positions instead of their initialised defaults.
+        connectivity_check (default True): only tiles in the largest connected component of the
+        valid-pair graph (intra- and inter-layer pairs, whole stack) define the global shift and the
+        mFOV centers; tiles in small islands are treated as unconstrained, because an isolated
+        group would otherwise be placed at the center of the mosaic. mFOVs with no valid tile at
+        all are placed from the nearest orphan_neighbors (default 6) mFOVs of the same layer that
+        have solved tiles, using the nominal spacing between them. Set connectivity_check=False for
+        the previous behavior.
     analyze_solve_residuals(**kwargs)
         Analyze per-pair residual errors from the most recent stack solve, flag outlier pairs
         (robust MAD test), and optionally invalidate them in place for a re-solve. Can split
@@ -576,6 +590,9 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
     replace_tiles_with_canonical_mfov_positions(outliers=None, **kwargs)
         Overwrite tr_matr translations of the selected tiles with their canonical mFOV-hexagon
         positions. With outliers=None, targets every tile that takes part in no valid pair.
+        By default (connectivity_check=True) tiles outside the main connected component do not
+        contribute to the mFOV-center estimate; an explicit tile_valid_flat mask overrides this, and
+        orphan mFOVs are placed from neighbouring mFOVs (orphan_neighbors).
     invalidate_pairs_for_tiles(outliers, **kwargs)
         Invalidate the pairwise constraints involving a set of outlier tiles, so a subsequent
         solve_stack_stitching() drops them. Accepts outliers from any detector in this class.
@@ -596,6 +613,18 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
             - tikhonov_damp (per-tile L2 toward 1.0)
             - target_damp (per-pair L2 toward detector-prior ratios from compute_detector_target_intensity_ratios)
             - anchor_damp (per-tile L2 toward each tile's own measured whole-frame log-intensity — Z-local and detector-aware).
+        Robustness controls:
+            - ratio_range (default (0.25, 4.0), None disables): pairs whose intensity ratio is outside
+              the range are dropped from the solve (dark / blank overlaps give ratios like 0.0003 or 3500).
+            - exclude_bad_tiles (default True): if flag_bad_intensity_tiles() has been run, pairs touching
+              flagged tiles are dropped, flagged tiles get no anchor row, and after the solve their scale is
+              set to the median scale of the good tiles of the same layer.
+    flag_bad_intensity_tiles(**kwargs)
+        Flag tiles with anomalous whole-frame intensity (dmeans - I0 non-positive, or deviating by more
+        than log_thr = 0.25 in ln from the same tile in +/- half_window = 3 neighbouring layers, after
+        removing the layer-wide median deviation so that uniform per-layer gain changes are not flagged).
+        Stores the result in self.bad_intensity_tiles. Requires evaluate_FIBSEM_statistics() and
+        generate_I0_SNR_report() (tile_I0s).
     generate_transformation_report(**kwargs)
         Generate Report Plot for transformation summary. 
         plot_traces selects whether the drawn traces include common-mode layer drift ('shifted', default) or match the detection metric ('deviation').
