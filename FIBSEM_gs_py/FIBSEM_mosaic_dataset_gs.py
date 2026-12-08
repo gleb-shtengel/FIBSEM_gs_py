@@ -7706,6 +7706,15 @@ class FIBSEM_mosaic_dataset:
           If True (default) and flag_bad_intensity_tiles() has been run (self.bad_intensity_tiles),
           all pairs touching flagged tiles are dropped, flagged tiles get no anchor row, and after
           the solve their scale is set to the median scale of the good tiles in the same layer.
+        bad_tile_fill : 'layer' (default) or 'sfov'
+          Reference group for the median used to replace flagged tiles' scale (and I0, if
+          fill_bad_tile_I0s). 'layer': all good tiles of the same layer. 'sfov': good tiles of the
+          same layer with the same tile index within the mFOV (tile % TPM), i.e. the same detector.
+          An SFOV with no good tile in that layer falls back to the layer median.
+        fill_bad_tile_I0s : bool
+          If True, flagged tiles' I0 in self.tile_I0s is replaced by the same median rule. The
+          original array is kept in self.tile_I0s_original and each call starts from it, so
+          re-running with different flags/options is safe. Default False.
 
         verbose : boolean
           Display intermediate results. Default is False.
@@ -7728,6 +7737,8 @@ class FIBSEM_mosaic_dataset:
         anchor_degree_weighted = kwargs.get('anchor_degree_weighted', True)
         exclude_bad_tiles    = kwargs.get('exclude_bad_tiles', True)
         ratio_range          = kwargs.get('ratio_range', (0.25, 4.0))
+        bad_tile_fill        = kwargs.get('bad_tile_fill', 'layer')       # 'layer' or 'sfov'
+        fill_bad_tile_I0s    = kwargs.get('fill_bad_tile_I0s', False)
 
         w_sqrt_intra = np.sqrt(intralayer_weight)
         w_sqrt_inter = np.sqrt(interlayer_weight)
@@ -7902,13 +7913,45 @@ class FIBSEM_mosaic_dataset:
         log_scales -= np.mean(log_scales)
         tile_scales = 1.0 / np.exp(log_scales).reshape(self.nz_tiles, self.n_tiles_per_layer)
 
-        # Bad tiles carried no constraints: give them their layer's median scale (good tiles only).
+        # Bad tiles carried no constraints: replace their scale (and optionally I0) with a median
+        # over good tiles of the same layer ('layer') or of the same layer AND same SFOV ('sfov').
         if bad_flat is not None and bad_flat.any():
             bad2d = bad_flat.reshape(self.nz_tiles, self.n_tiles_per_layer)
+            TPM = int(getattr(self, 'TPM', 91))
+            use_sfov = (bad_tile_fill == 'sfov') and (self.n_tiles_per_layer % TPM == 0)
+            if bad_tile_fill == 'sfov' and not use_sfov:
+                print('solve_intensity_normalization: n_tiles_per_layer not divisible by TPM={}; '
+                      'falling back to per-layer median for bad tiles'.format(TPM))
+            if fill_bad_tile_I0s:
+                if getattr(self, 'tile_I0s_original', None) is None or \
+                        np.shape(self.tile_I0s_original) != np.shape(self.tile_I0s):
+                    self.tile_I0s_original = np.array(self.tile_I0s, copy=True)
+                I0s_new = np.array(self.tile_I0s_original, dtype=float, copy=True)   # always start from original
+            def _fill(arr, z, good_z, bad_z):
+                if use_sfov:
+                    a = arr[z].reshape(-1, TPM)            # (n_mfov, TPM): column = SFOV
+                    g = good_z.reshape(-1, TPM)
+                    am = np.where(g, a, np.nan)
+                    with np.errstate(all='ignore'):
+                        med_sfov = np.nanmedian(am, axis=0)    # (TPM,) median per SFOV over good mFOVs
+                    med_layer = np.median(arr[z, good_z]) if good_z.any() else np.nan
+                    med_sfov = np.where(np.isfinite(med_sfov), med_sfov, med_layer)   # SFOV with no good tile
+                    idx = np.flatnonzero(bad_z) % TPM
+                    return med_sfov[idx]
+                return np.median(arr[z, good_z]) if good_z.any() else np.nan
             for z in np.flatnonzero(bad2d.any(axis=1)):
                 good_z = ~bad2d[z]
-                fill = np.median(tile_scales[z, good_z]) if good_z.any() else 1.0
-                tile_scales[z, bad2d[z]] = fill
+                fill = _fill(tile_scales, z, good_z, bad2d[z])
+                tile_scales[z, bad2d[z]] = np.where(np.isfinite(fill), fill, 1.0)
+                if fill_bad_tile_I0s:
+                    fi = _fill(I0s_new, z, good_z, bad2d[z])
+                    if np.all(np.isfinite(fi)):
+                        I0s_new[z, bad2d[z]] = fi
+            if fill_bad_tile_I0s:
+                self.tile_I0s = I0s_new
+                if verbose:
+                    print('Bad-tile I0s replaced by {} medians (originals kept in self.tile_I0s_original)'.format(
+                        'per-SFOV' if use_sfov else 'per-layer'))
 
         if verbose:
             print('Intensity normalization method: ' + method)

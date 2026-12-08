@@ -619,6 +619,12 @@ pip install git+https://github.com/gleb-shtengel/FIB-SEM.git#egg=FIBSEM_gs_py
             - exclude_bad_tiles (default True): if flag_bad_intensity_tiles() has been run, pairs touching
               flagged tiles are dropped, flagged tiles get no anchor row, and after the solve their scale is
               set to the median scale of the good tiles of the same layer.
+            - bad_tile_fill ('layer' default, or 'sfov'): reference group for that median. 'sfov' uses the good
+              tiles of the same layer with the same tile index within the mFOV (tile % TPM, i.e. same detector);
+              an SFOV with no good tile in the layer falls back to the layer median.
+            - fill_bad_tile_I0s (default False): also replace flagged tiles' I0 in self.tile_I0s with the same
+              median rule. Originals are kept in self.tile_I0s_original and every call starts from them
+              (set tile_I0s_original = None after recomputing I0s).
     flag_bad_intensity_tiles(**kwargs)
         Flag tiles with anomalous whole-frame intensity (dmeans - I0 non-positive, or deviating by more
         than log_thr = 0.25 in ln from the same tile in +/- half_window = 3 neighbouring layers, after
